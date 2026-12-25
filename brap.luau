@@ -77,6 +77,9 @@ local DRAW_FORWARD = 60       -- metres to draw forward looking for a spot where
 local MARKER_MARGIN = 0.4     -- metres short of a platform stop board (reached within ~1 m)
 local BUFFER_MARGIN = 1.5     -- metres short of the buffer-stop sensor
 local LIMIT_MARGIN = 0        -- mph below each limit (the game only penalises limit + 6)
+local CALLING_ON_SPEED = 15   -- mph into a platform where another train is standing
+local COUPLE_SPEED = 2        -- mph when joining another train (the game calls 3 and above a hard coupling)
+local DIVIDE_DRAW = 3         -- studs to draw forward after dividing (the game asks for 2.5)
 
 local connections, cleanups = {}, {}
 local function cfg(name, default) local v = link:GetAttribute(name) if v == nil then return default end return v end
@@ -91,8 +94,20 @@ local function trainAndPhysics()
     return tr, ph
 end
 
--- Door state lives in toggleDoors' upvalues: 3 closing, 4 in station, 5 doors open, 7 guard aboard,
--- 15 utils, 16 departure time.
+-- The model is named after the train's id, which is the driver's name except in timetabled servers.
+local function trainId() return Players.LocalPlayer:GetAttribute("TrainId") or Players.LocalPlayer.Name end
+local function ownModel() return workspace.Trains:FindFirstChild(trainId()) end
+
+-- Joining and dividing trains. The game holds the doors, and at times the controls, meanwhile.
+local Formation = select(2, pcall(require, M.Gameplay.TrainHandling.FormationDriver))
+local function formation(name)
+    if type(Formation) ~= "table" or type(Formation[name]) ~= "function" then return nil end
+    local ok, value = pcall(Formation[name])
+    return ok and value or nil
+end
+
+-- Door state lives in toggleDoors' upvalues: 3 closing, 4 in station, 5 doors open, 8 guard aboard,
+-- 15 departure time, 16 utils.
 local toggleDoorsFn
 do
     local entry = Handler._callbacks and Handler._callbacks["Toggle Doors"]
@@ -107,10 +122,10 @@ local function doorState()
     if not toggleDoorsFn then return nil end
     -- Keep false values: "doors closed" is false, and `ok and v or nil` would turn it into nil.
     local up = function(i) local ok, v = pcall(debug.getupvalue, toggleDoorsFn, i) if ok then return v end return nil end
-    local closing, inStation, open, utils, departAt = up(3), up(4), up(5), up(15), up(16)
+    local closing, inStation, open, departAt, utils = up(3), up(4), up(5), up(15), up(16)
     if type(inStation) ~= "boolean" or type(open) ~= "boolean" then return nil end
     local now = (type(utils) == "table" and type(utils.tick) == "function") and utils:tick() or os.time()
-    return { inStation = inStation, open = open, closing = closing == true, guard = up(7) == true,
+    return { inStation = inStation, open = open, closing = closing == true, guard = up(8) == true,
         departReady = type(departAt) ~= "number" or departAt <= now }
 end
 
@@ -172,20 +187,73 @@ table.insert(cleanups, function() Triggers:remove("AWSVisual", onAws) end)
 
 -- Power-up uses the same functions the game's "No power" prompt buttons call.
 local powerFns = {}
-for _, name in ipairs({ "toggleEngine", "toggleBattery", "togglePantograph" }) do
+for _, name in ipairs({ "toggleEngine", "toggleBattery", "togglePantograph", "toggleThirdRail" }) do
     local ok, fn = pcall(filtergc, "function", { Name = name }, true)
     if ok and type(fn) == "function" then powerFns[name] = fn end
 end
 local nextPowerAttempt = 0
+-- Where the wires or the third rail end, the game asks for another power source: upvalue 2 of
+-- showPowerNotifications is the source it wants, 5 holds whether it has asked yet.
+local okPrompt, powerPrompt = pcall(filtergc, "function", { Name = "showPowerNotifications" }, true)
+local changeoverTo, changeoverPh, changeoverAt = nil, nil, 0
+local function changeOver(ph)
+    if changeoverPh ~= ph then changeoverTo, changeoverPh = nil, ph end
+    if okPrompt and type(powerPrompt) == "function" then
+        local ok, wanted = pcall(debug.getupvalue, powerPrompt, 2)
+        local ok5, flags = pcall(debug.getupvalue, powerPrompt, 5)
+        if ok and ok5 and type(wanted) == "string" and type(flags) == "table" and flags.hasShownChangeoverNotif
+            and changeoverTo ~= wanted then changeoverTo, changeoverAt = wanted, os.clock() end
+    end
+    if not changeoverTo then
+        -- An empty battery still counts as power on, so the game never offers another source. Switch it
+        -- off when the train has one, and powerUp picks it.
+        if ph.currentPowerSource == "Battery" and ph.batteryState and powerFns.toggleBattery and os.clock() >= nextPowerAttempt then
+            local ok, left = pcall(ph.getBatteryPercent, ph)
+            local okT, types = pcall(ph.getPowerTypes, ph)
+            if ok and left <= 0 and okT and type(types) == "table" and (types.Diesel or types.OHLE or types.ThirdRail) then
+                nextPowerAttempt = os.clock() + 2
+                pcall(powerFns.toggleBattery)
+                return "power source"
+            end
+        end
+        return
+    end
+    if ph.currentPowerSource == changeoverTo or os.clock() - changeoverAt > 60 then changeoverTo = nil; return end
+    if os.clock() < nextPowerAttempt then return "power source" end
+    nextPowerAttempt = os.clock() + 5
+    local action
+    -- The old source has to go off first.
+    if ph.pantoState and changeoverTo ~= "OHLE" then action = "togglePantograph"
+    elseif ph.thirdRailState and changeoverTo ~= "ThirdRail" then action = "toggleThirdRail"
+    elseif changeoverTo == "OHLE" and not ph.pantoState then action = "togglePantograph"
+    elseif changeoverTo == "ThirdRail" and not ph.thirdRailState then action = "toggleThirdRail"
+    elseif changeoverTo == "Battery" and not ph.batteryState then action = "toggleBattery"
+    elseif changeoverTo == "Diesel" and not ph.engineSounds and not ph.engineState then action = "toggleEngine" end
+    if action and powerFns[action] then pcall(powerFns[action]) end
+    return "power source"
+end
 local function powerUp(ph)
     if os.clock() < nextPowerAttempt then return end
     nextPowerAttempt = os.clock() + 5
     local okT, types = pcall(ph.getPowerTypes, ph)
     types = okT and type(types) == "table" and types or {}
+    -- The game knows whether there are wires or a third rail here; without its answer, go by the train.
+    local source
+    local okS, wanted = pcall(function() return TH.powerToSwitchOn() end)
+    if changeoverTo and changeoverPh == ph then source = changeoverTo
+    elseif okS and type(TH.powerToSwitchOn) == "function" then source = wanted
+    elseif types.OHLE then source = "OHLE"
+    elseif types.ThirdRail then source = "ThirdRail"
+    elseif types.Battery and ph:getBatteryPercent() > 0 then source = "Battery"
+    elseif types.Diesel then source = "Diesel" end
     local action
-    if types.OHLE and not ph.pantoState then action = "togglePantograph"
-    elseif types.Battery and not ph.batteryState and ph:getBatteryPercent() > 0 then action = "toggleBattery"
-    elseif types.Diesel and not ph.engineSounds and not ph.engineState then action = "toggleEngine" end
+    if source == "OHLE" and not ph.pantoState then
+        -- The pantograph and the third rail cannot be used together.
+        action = ph.thirdRailState and "toggleThirdRail" or "togglePantograph"
+    elseif source == "ThirdRail" and not ph.thirdRailState then
+        action = ph.pantoState and "togglePantograph" or "toggleThirdRail"
+    elseif source == "Battery" and not ph.batteryState then action = "toggleBattery"
+    elseif source == "Diesel" and not ph.engineSounds and not ph.engineState then action = "toggleEngine" end
     if action and powerFns[action] then pcall(powerFns[action]) end
     return action
 end
@@ -206,24 +274,136 @@ end
 -- rail wetness (rain above 50%, ignored in tunnels) and low speed; sanding adds 20%.
 -- Slipping triples the weather loss (75% of the force gone in full rain), so more is worse.
 local function wetness(ph)
-    -- The physics handler keeps wetness as weatherGrip = wetness / 4, halved while sanding.
-    return math.clamp((ph.weatherGrip or 0) * 4 * (sand and sand.enabled and 2 or 1), 0, 1)
+    -- The physics handler keeps wetness as weatherGrip = wetness / 4, halved while sanding and 0 in tunnels.
+    -- A stop begun in a tunnel can end in the rain outside.
+    return math.clamp(math.max((ph.weatherGrip or 0) * 4 * (sand and sand.enabled and 2 or 1),
+        tonumber(workspace:GetAttribute("EffectIntensity")) or 0), 0, 1)
+end
+-- The wheels slip on wet rails, and those stay wet long after the rain. Arcade controls ignore that part.
+local function railWetness(ph)
+    if Inputs:getThrottleType() == "SpeedSet" then return wetness(ph) end
+    return math.clamp(math.max(wetness(ph), tonumber(workspace:GetAttribute("RailWetness")) or 0), 0, 1)
+end
+-- With realistic physics on, the game works out the grip of every coach instead, and its stopping
+-- distance already includes the grip.
+local function adhesion(ph)
+    return ph.useAdhesionModel and type(ph.adhesionState) == "table" and ph.adhesionState or nil
+end
+-- The same grip without sand, and without the shelter of a tunnel: stops are planned with this one.
+local function bareGrip(state)
+    return setmetatable({ sanding = false, thirds = {} }, { __index = state })
+end
+-- Hardest brake that keeps every wheel turning, from this speed down to a stand. Coaches without
+-- wheelslide protection lock their wheels above it, and slow brakes cannot be eased in time to free them.
+-- Coaches with it drop to 85% of their grip above it, so a slightly weaker brake stops them sooner.
+local function brakeCeiling(ph, v, state)
+    local ok, lock, slide = pcall(function()
+        local lock, slide = 1, 1
+        for speed = 0, math.ceil(v / 5) * 5, 5 do
+            local g = state:getGroups(speed * 0.44704, ph.reversed)
+            local share = 1 - g.wspShare
+            local full = ph.profile.braking * 1.25 * (1 - math.clamp((speed - 20) / 70, 0, 1) * 0.25)
+            if g.lockWeight > 0 and share > 0 then lock = math.min(lock, 0.93 * g.lockGrip * g.lockWeight / (full * share)) end
+            if g.wspWeight > 0 and share < 1 then slide = math.min(slide, g.wspGrip * g.wspWeight / (full * g.wspShare)) end
+        end
+        return lock, slide
+    end)
+    if not ok then return MAX_BRAKE end
+    -- Only whole notches can be set, so plan with the one below.
+    local steps = Inputs:getBrakeSteps()
+    local notch = steps and steps >= 2 and 0.8 / (steps - 1) or 0.01
+    local function below(level) return math.max(math.floor(level / notch + 1e-6) * notch, notch, 0.1) end
+    local level = MAX_BRAKE
+    if lock < MAX_BRAKE then level = below(lock) end
+    -- If the notch below is far below, letting the protection work brakes better.
+    if slide * 0.97 < level and below(slide * 0.97) >= slide * 0.85 then level = below(slide * 0.97) end
+    return level
+end
+-- Motors trip on too much current, and reset only after 5 seconds without any power.
+local function motorLimit(ph, v)
+    local ok, m = pcall(ph.getMotors, ph)
+    if not ok or type(m) ~= "table" or type(m.heat) ~= "number" then return 1 end
+    if m.tripped then return 0, true end
+    local hot = m.heat / math.max(m.overloadLimit or 1, 0.001) > 0.75
+    -- Current allowed, as a share of the rating: they trip at TripCurrent, and heat up above ContinuousCurrent.
+    local i = hot and (m.ContinuousCurrent or 0.7) * 0.95 or 1e9
+    if m.Control ~= "tapChanger" then return hot and 2 * i * i / (i + 1) or 1 end
+    -- A tap changer feeds a voltage: at a standstill, full voltage is far too much current.
+    i = math.min(i, 0.95)
+    local speed = math.max(v, 0) * 0.44704 / m.baseSpeed
+    return math.clamp((m.Resistance * i * i + (m.Resistance + 2 * speed) * i) / (1 + i) / m.maxVoltage, 0, 1)
+end
+-- Most power the driven wheels can put down at this speed: 3% below the slip point.
+local function powerCeiling(ph, v, state)
+    local ok, share = pcall(function()
+        local source = ph.profile.power[ph.currentPower][ph.currentPowerSource]
+        local ms = math.max(v, 0) * 0.44704
+        local limit = state:tractionLimit(ms, ph.reversed, ph.currentPower) * 0.97
+        local m = ph:getMotors()
+        if m and m.Control == "tapChanger" then
+            local lo, hi = 0, 1
+            for _ = 1, 12 do
+                local mid = (lo + hi) / 2
+                local i = m.currentAtVoltage(mid * m.maxVoltage, ms / m.baseSpeed, m.Resistance)
+                if m.startForce * 2 * i * i / (i + 1) < limit then lo = mid else hi = mid end
+            end
+            return hi
+        elseif m then
+            return limit / m.startForce
+        end
+        -- At speed the engine's rated power is the limit, not the grip.
+        if (source.RatedPower or 0) > 0 and source.RatedPower / math.max(ms, 0.1) <= limit then return 1 end
+        return limit / (source.PowerOutput * 0.1 * (1 - math.clamp((v - 30) / 70, 0, 1) * 0.15))
+    end)
+    return ok and share == share and math.clamp(share, 0.02, 1) or 1
+end
+-- Should the wheels spin all the same, cut the power, then give it back slowly.
+local tractionCap = 1
+-- Returns the share the wheels can hold, the share the motors can take, and whether the motors have tripped.
+local function powerLimit(ph, v, dt)
+    local state = adhesion(ph)
+    if not state then tractionCap = 1; return 1, 1, false end
+    if (state.tractionCreep or 0) > 0.25 or state.relayPhase == "cut" then tractionCap = math.max(0.2, tractionCap - dt * 0.6)
+    else tractionCap = math.min(1, tractionCap + dt * 0.08) end
+    local limit, tripped = motorLimit(ph, v)
+    -- Trains with slip control hold the best grip by themselves.
+    local ok, groups = pcall(state.getGroups, state, v * 0.44704, ph.reversed, ph.currentPower)
+    local controlled = ok and groups.control == "creep"
+    return math.min(tractionCap, controlled and 1 or powerCeiling(ph, v, state)), limit, tripped
 end
 local function gripLimit(ph, v, sanding)
-    local wet = wetness(ph)
-    return math.clamp(v * 0.015 + 1 - wet * 0.4, 0, 1) * (sanding and 1.2 or 1)
+    if adhesion(ph) then return 1 end
+    local wet = railWetness(ph)
+    local limit = math.clamp(v * 0.015 + 1 - wet * 0.4, 0, 1) * (sanding and 1.2 or 1)
+    -- Grip falls as the train slows: right on the limit, the wheels slip a frame later.
+    return limit < 1 and limit - 0.015 or limit
 end
 
 -- Sand while the wanted power or brake would slip the wheels, plus a second so it does not
 -- flicker, and once started until the demand is clearly below the slip point. Only sanding started here is stopped here; the player's own is left alone.
 local sandStarted, sandUntil, nextSandToggle = false, 0, 0
-local function updateSanders(ph, v, demand)
+local SAND_RESERVE = 0.3 -- share of the sand kept back for braking
+local function updateSanders(ph, v, throttle, brake)
     if not sand then return false end
     if not sand.enabled then sandStarted = false end
     local now = os.clock()
-    local bare = gripLimit(ph, v, false)
-    if sandStarted and bare < 1 then bare *= 0.8 end
-    if cfg("CfgAutoSand", true) and v > 0 and demand > bare + 0.01 then sandUntil = now + 1 end
+    local ease = sandStarted and 0.8 or 1
+    local state = adhesion(ph)
+    local slips
+    if state then
+        -- Grip with the rail as it is now, but without sand.
+        local bare = setmetatable({ sanding = false }, { __index = state })
+        local spare = sand.remainingDuration > (sand.maxDuration or 0) * SAND_RESERVE
+        -- Sand adds nothing on dry rail.
+        slips = (state.rain or 0) > 0 and (state.sliding
+            or brake > 0 and brake > brakeCeiling(ph, v, bare) * ease + 0.01
+            or spare and (state.slipping or state.wantsSand or throttle > 0 and throttle > powerCeiling(ph, v, bare) * ease + 0.01))
+    else
+        local bare = gripLimit(ph, v, false)
+        if bare < 1 then bare *= ease end
+        slips = math.max(throttle, brake) > bare + 0.01
+    end
+    if cfg("CfgAutoSand", true) and v > 0 and slips then sandUntil = now + 1 end
     local wanted = now < sandUntil
     if now >= nextSandToggle then
         if wanted and not sand.enabled and sand.remainingDuration > 0 then
@@ -248,9 +428,43 @@ end
 -- slip, so the slow end, where grip cannot hold the full brake, is worked out at the lower level.
 -- Rain also weakens the brake, and sanding halves that loss only while it runs. Always plan for the
 -- loss without sand: sanding stops at speed, and a plan made while it was on would come up short.
-local function stopDist(ph, v, b)
+-- With realistic physics one distance takes the game thousands of steps, and the searches below ask for
+-- dozens per frame: keep each whole mph for a moment and read between them.
+-- `grade` is the average slope down to the stop. Tunnels add drag that ends with the tunnel, so it is left out.
+local distCache, distCacheAt = {}, 0
+local function cachedDist(ph, v, b, grade)
+    if os.clock() - distCacheAt > 0.5 then distCache, distCacheAt = {}, os.clock() end
+    -- Rounded down, so the distance is never too short.
+    b = math.max(math.floor(b * 25 + 1e-6), 1) / 25
+    grade = math.floor(grade * 1000) / 1000
+    -- Sand can run out: count on the grip without it. The time the brake takes to come on is added in delayLoss.
+    local bare = setmetatable({ adhesionState = bareGrip(ph.adhesionState), appliedBrake = 1, grade = grade, tunnelFraction = 0 }, { __index = ph })
+    local key = grade * 1000 + b
+    local row = distCache[key]
+    if not row then row = {}; distCache[key] = row end
+    -- A lever with notches may round up to one that sets off the wheelslide protection, which brakes less.
+    local steps = Inputs:getBrakeSteps()
+    local notch = steps and steps >= 2 and 0.8 / (steps - 1) or nil
+    local up = notch and math.round(b / notch) * notch or b
+    local function at(speed)
+        if speed <= 0 then return 0 end
+        if not row[speed] then
+            local ok, d = pcall(ph.getStoppingDistance, bare, speed, b)
+            if ok and up > b then
+                local okUp, other = pcall(ph.getStoppingDistance, bare, speed, up)
+                if okUp then d = math.max(d, other) end
+            end
+            row[speed] = ok and type(d) == "number" and d or speed * speed * 0.06
+        end
+        return row[speed]
+    end
+    local low = math.floor(v)
+    return at(low) + (at(low + 1) - at(low)) * (v - low)
+end
+local function stopDist(ph, v, b, grade)
     if v <= 0 then return 0 end
-    local bare = setmetatable({ weatherGrip = wetness(ph) / 4 }, { __index = ph })
+    if adhesion(ph) then return cachedDist(ph, v, b, grade) end
+    local bare = setmetatable({ weatherGrip = wetness(ph) / 4, appliedBrake = 1, grade = grade, tunnelFraction = 0 }, { __index = ph })
     local function raw(speed, level)
         local ok, d = pcall(ph.getStoppingDistance, bare, speed, level)
         return (ok and type(d) == "number") and d or speed * speed * 0.06
@@ -259,31 +473,116 @@ local function stopDist(ph, v, b)
     -- brake just under the slip point, so sanding was never asked for.
     local sanding = canSand()
     local floorGrip = gripLimit(ph, 0, sanding)
-    if b <= floorGrip then return raw(v, b) end
-    local slow = math.min(v, (b - floorGrip) / (0.015 * (sanding and 1.2 or 1)))
-    -- Grip climbs from floorGrip to b over this range, and most of the distance is at the fast end.
-    return raw(v, b) - raw(slow, b) + raw(slow, floorGrip + (b - floorGrip) * 0.6)
+    -- Arcade controls keep further below the slip point, and their notches can round down (see apply).
+    -- Below 3 mph they brake at 0.4 or fully, and in the last mph only fully, which slips and slows less.
+    local late = 0
+    if floorGrip < 0.9 and Inputs:getThrottleType() == "SpeedSet" then
+        floorGrip = math.max(floorGrip - 0.16, 0.4)
+        local last, crawl = math.min(v, 3), math.min(v, 1)
+        late = math.max(raw(last, 0.4) - raw(last, math.min(b, floorGrip)), 0)
+            + math.clamp(raw(crawl, 0.25) - raw(crawl, 0.4), 0, 2)
+    end
+    -- A lever with notches needs the grip for the whole notch, and stays on the one below until then.
+    local steps = Inputs:getThrottleType() ~= "SpeedSet" and Inputs:getBrakeSteps() or 0
+    local notch = steps and steps >= 2 and 0.8 / (steps - 1) or nil
+    local top = notch and math.max(b, math.round(b / notch) * notch) or b
+    if top <= floorGrip then return raw(v, b) + late end
+    local slow = math.min(v, (top - floorGrip) / (0.015 * (sanding and 1.2 or 1)))
+    -- Grip climbs from floorGrip to the brake wanted over this range.
+    local level = floorGrip + (b - floorGrip) * 0.5
+    if notch then level = math.max(math.floor(floorGrip / notch + 1e-6), 1) * notch end
+    return raw(v, b) - raw(slow, b) + raw(slow, math.min(level, b)) + late
 end
-local function allowedSpeed(ph, d, vt, plan)
+-- Realistic brakes take time to come on, and until then the train runs on at about its present speed.
+-- Only the part of the brake that is not on yet counts.
+local function delayLoss(ph, v, b)
+    local time = ph.useBrakeDelays and ph.profile and tonumber(ph.profile.brakeApplyTime) or 0
+    if time <= 0 then return 0 end
+    return v * 0.44704 * math.max(0, b - (ph.appliedBrake or 0)) / 0.8 * time / 2
+end
+local function slowDist(ph, v, vt, b, grade)
+    return stopDist(ph, v, b, grade) - stopDist(ph, vt, b, grade) + delayLoss(ph, v, b)
+end
+-- Metres of track worth knowing: what a stop from this speed takes with the gentlest planned brake, plus 20%.
+local function lookAhead(ph, v)
+    return (stopDist(ph, v + 3, GENTLE_PLAN_BRAKE, math.min(tonumber(ph.grade) or 0, 0)) + delayLoss(ph, v, GENTLE_PLAN_BRAKE)) * 1.2
+end
+local function allowedSpeed(ph, d, vt, plan, grade)
     if d <= 0 then return vt end
-    local base = stopDist(ph, vt, plan)
     local lo, hi = vt, 200
     for _ = 1, 14 do
         local mid = (lo + hi) / 2
-        if stopDist(ph, mid, plan) - base <= d then lo = mid else hi = mid end
+        if slowDist(ph, mid, vt, plan, grade) <= d then lo = mid else hi = mid end
     end
     return lo
 end
-local function requiredBrake(ph, v, d, vt)
-    if v <= vt then return 0 end
-    if d <= 0.05 then return MAX_BRAKE end
-    if stopDist(ph, v, MAX_BRAKE) - stopDist(ph, vt, MAX_BRAKE) > d then return MAX_BRAKE end
-    local lo, hi = 0.02, MAX_BRAKE
+-- Second result: even the hardest brake allowed is not enough.
+local function requiredBrake(ph, v, d, vt, most, grade)
+    if v <= vt then return 0, false end
+    if d <= 0.05 or slowDist(ph, v, vt, most, grade) > d then return most, true end
+    local lo, hi = 0.02, most
     for _ = 1, 12 do
         local mid = (lo + hi) / 2
-        if stopDist(ph, v, mid) - stopDist(ph, vt, mid) > d then lo = mid else hi = mid end
+        if slowDist(ph, v, vt, mid, grade) > d then lo = mid else hi = mid end
     end
-    return hi
+    return hi, false
+end
+
+-- Slope ahead. The game brakes with the slope under the train at that moment, taken from its first and last
+-- bogie, so what counts for a stop is how much the train as a whole climbs or falls on the way there.
+local profile = { s = {}, y = {}, moved = 0 } -- metres ahead of the leading bogie, and height
+local function setProfile(path, front)
+    local s, y = {}, {}
+    local last, dist = front, 0
+    for i, point in ipairs(path or {}) do
+        local step = (point - last).Magnitude * STUD
+        if i == 1 or step > 0.01 then
+            dist = dist + step
+            s[#s + 1], y[#y + 1] = dist, point.Y * STUD
+        end
+        last = point
+    end
+    -- The first point lies on the rail, the bogie a little above it: count distances from there.
+    local start = s[1] or 0
+    for i = 1, #s do s[i] = s[i] - start end
+    profile = { s = s, y = y, moved = 0 }
+end
+local function heightAhead(at, grade)
+    local s, y = profile.s, profile.y
+    local n = #s
+    if at <= 0 then return y[1] + at * grade end
+    if at >= s[n] then
+        -- Past the known track: carry on with the slope over its last 100 metres.
+        local i = n
+        while i > 1 and s[n] - s[i] < 100 do i = i - 1 end
+        return y[n] + (at - s[n]) * (y[n] - y[i]) / math.max(s[n] - s[i], 1)
+    end
+    local lo, hi = 1, n
+    while hi - lo > 1 do
+        local mid = math.floor((lo + hi) / 2)
+        if s[mid] <= at then lo = mid else hi = mid end
+    end
+    return y[lo] + (y[hi] - y[lo]) * (at - s[lo]) / math.max(s[hi] - s[lo], 1e-3)
+end
+local function gradeTo(ph, d)
+    local here = tonumber(ph.grade) or 0
+    local s = profile.s
+    if d < 5 or #s < 2 or s[#s] < 30 then return here end
+    local length = math.min((tonumber(ph.trainLength) or 0) * STUD, 600)
+    if length < 10 then length = 100 end
+    -- The game makes climbs easier for trains that could not start on them, but never a descent.
+    -- It goes by the grip out in the open, which a tunnel hides.
+    local state = adhesion(ph)
+    local open = setmetatable({ weatherGrip = wetness(ph) / 4, slipThreshold = 1 - railWetness(ph) * 0.4,
+        adhesionState = state and bareGrip(state) }, { __index = ph })
+    local ok, most = pcall(ph.easeClimb, open, 0.1)
+    most = ok and type(most) == "number" and most or 0.1
+    local sum, samples = 0, math.clamp(math.ceil(d / 50), 2, 20)
+    for i = 1, samples do
+        local at = profile.moved + d * (i - 0.5) / samples
+        sum = sum + math.clamp((heightAhead(at, here) - heightAhead(at - length, here)) / length, -0.1, most)
+    end
+    return sum / samples
 end
 
 -- Signal aspects: 0 is danger for every head. Caution = not clear (AWS's own clear test).
@@ -329,7 +628,7 @@ end
 -- Track walker. The game steers each bogie by raycasting down onto short "Collision" pieces, and
 -- triggers signs by raycasting along the bogie's path. Walking the same pieces ahead of the leading
 -- bogie finds exactly the signs this train will cross, whatever the curve or neighbouring tracks.
-local WALK_MAX = 2600 -- studs
+local walkMax = 2600 -- studs; more when the train needs longer to stop
 local function horizontal(vec) return vec * Vector3.new(1, 0, 1) end
 
 -- Same expansion as the game's Bogies:setupJunction: the track pieces of the chosen branch.
@@ -367,8 +666,8 @@ local function walkTrack(startPos, startDir, seedPieces, choose)
     while #queue > 0 do
         local w = table.remove(queue, 1)
         setPieces(w, w.pieces)
-        for _ = 1, 900 do
-            if w.dist >= WALK_MAX then break end
+        for _ = 1, 2000 do
+            if w.dist >= walkMax then break end
             trackParams.IncludeInstances = w.pieces
             local hit = workspace:Raycast(w.p + w.dir * 0.3 + Vector3.new(0, 2, 0), Vector3.new(0, -7, 0), trackParams)
             local part = hit and hit.Instance
@@ -407,7 +706,7 @@ local function walkTrack(startPos, startDir, seedPieces, choose)
                     if sensor.Name == "SpeedLimit" then
                         table.insert(signs, { studs = at, part = sensor, sure = w.sure })
                     elseif w.sure and sensor.Name:find("^EnableDoors") then
-                        table.insert(stations, { studs = at, kind = sensor.Name, id = sensor:GetAttribute("Station") })
+                        table.insert(stations, { studs = at, kind = sensor.Name, id = sensor:GetAttribute("Station"), part = sensor })
                     elseif sensor.Name == "JunctionSensor" then
                         local names, others = choose(sensor, at)
                         nextP, nextDir = s.Position - Vector3.new(0, 0.2, 0), travel.Unit
@@ -526,6 +825,44 @@ local function listed(text, ...)
     return false
 end
 local function blank(text) return text == nil or text == "" end
+-- Metres to the buffers this train is heading for. The game measures to the nearest ones of the platform,
+-- but some platforms (LTN 5) have a second set at the near end, for trains from the other direction.
+local okNumber, platformNumber = pcall(function() return require(game:GetService("ReplicatedStorage").Modules.PlatformNumber) end)
+local bufferKey, bufferParts, bufferScanAt = nil, {}, 0
+local function buffersAhead(tr, stn, platforms, lastStn, gameDistance)
+    local platform = type(platforms) == "table" and #platforms == 1 and platforms[1] or nil
+    local front, heading = geometry(tr)
+    if not platform or not front then return gameDistance end
+    local key = table.concat({ tostring(stn), tostring(platform), tostring(lastStn) }, " ")
+    if key ~= bufferKey or os.clock() - bufferScanAt > 5 then
+        bufferKey, bufferScanAt = key, os.clock()
+        local okN, number = pcall(function() return platformNumber(stn, platform) end)
+        number = tostring(okNumber and okN and number or platform)
+        local fromHere, any = {}, {}
+        for _, part in ipairs(workspace.Sensors:GetDescendants()) do
+            if part.Name == "Buffer" and part:IsA("BasePart") and part:GetAttribute("Station") == stn
+                and tostring(part:GetAttribute("Platform")) == number then
+                local from = part:GetAttribute("From")
+                if not from then table.insert(any, part)
+                elseif table.find(string.split(from, ","), tostring(lastStn)) then table.insert(fromHere, part) end
+            end
+        end
+        bufferParts = #fromHere > 0 and fromHere or any
+    end
+    if #bufferParts < 2 then return gameDistance end
+    -- They face the way the trains they are for travel, like the other sensors.
+    local nearest, farthest
+    for _, part in ipairs(bufferParts) do
+        local rel = horizontal(part.Position - front)
+        farthest = math.max(farthest or 0, rel.Magnitude)
+        if part.CFrame.LookVector:Dot(heading) > 0 then
+            local d = rel:Dot(heading) > 0 and rel.Magnitude or 0
+            nearest = math.min(nearest or math.huge, d)
+        end
+    end
+    -- None faces our way yet on a sharp curve: the right ones are at the far end.
+    return (nearest or farthest) * STUD
+end
 local rejectedBoards = setmetatable({}, { __mode = "k" })
 -- Boards face the trains they are for, so one looking the way we travel is for the other direction.
 local function facesTrain(tr, board, path)
@@ -615,7 +952,9 @@ local function quantThrottle(t, grip)
     local steps = Inputs:getThrottleSteps()
     t = math.clamp(t, 0, 1)
     if steps and steps > 0 then
-        return math.max(0, math.min(math.round(t * steps), math.floor(grip * steps + 1e-6))) / steps
+        -- The first notch is always allowed, or a train on slippery rail might never start.
+        local most = grip > 0 and math.max(1, math.floor(grip * steps + 1e-6)) or 0
+        return math.max(0, math.min(math.round(t * steps), most)) / steps
     end
     t = math.min(t, grip)
     return t < 0.1 and 0 or t
@@ -631,13 +970,33 @@ local function quantBrake(b, grip)
     end
     return math.max(math.min(b, grip), 0.1)
 end
+-- Arcade controls take a speed, and the game picks the power and brake: it brakes when the speed set, rounded
+-- down to a half (3.5, 4.5...), is below the train's whole mph, with 0.16 of brake for each mph between them,
+-- at least 0.4 and at most 0.8. Nothing set at all is 0.8. This gives the speed that makes it brake as asked.
+local function arcadeSpeed(v, brake)
+    if v < 1 or brake >= 0.76 then return 0 end
+    local set = v - brake * 6.25
+    if set > 2 then return math.clamp(math.floor(set), 2, math.max(math.floor(v) - 1, 2)) + 0.25 end
+    -- Below 2 the speed is not rounded, but near a stand there is little left to subtract: 0.4 or a full stop.
+    local most = math.max(0.4, (v - 0.05) * 0.16)
+    if v < 3 and brake > (most + 0.8) / 2 then return 0 end
+    return math.clamp(set, 0.05, math.max(math.floor(v) - 0.5, 0.05))
+end
 local function apply(tr, throttle, brake, target, grip)
     grip = grip or 1
     local kind = Inputs:getThrottleType()
     if kind == "SpeedSet" then
-        local top = tr.maxSpeed or 100
-        local wanted = (brake > 0 and target < 1) and 0 or math.clamp(target / top, 0, 1)
-        if math.abs(Inputs:getSpeedTarget() - wanted) > 1e-3 then Inputs:setSpeedTarget(wanted) end
+        local top = tr.maxSpeed or (tr.profile and tr.profile.maxSpeed) or 100
+        local v = math.max(tr.speed or 0, 0)
+        local set = target
+        -- Rounding can add 0.08 to the brake, and the notches a little more: stay clear of the slip point.
+        if brake > 0 then set = arcadeSpeed(v, math.min(brake, math.max(grip < 0.9 and grip - 0.1 or grip, 0.4)))
+        -- Its weakest brake is 0.4, so coasting means holding the speed until that much is needed.
+        elseif throttle <= 0 then set = math.min(target, math.floor(v) + 0.25)
+        -- Its power is a fifth for each mph wanted, up to the slip point itself: stay just below that.
+        elseif grip < 1 then set = math.min(target, v + 5 * grip - 0.5) end
+        local wanted = math.clamp(set / top, 0, 1)
+        if math.abs(Inputs:getSpeedTarget() - wanted) > 1e-5 then Inputs:setSpeedTarget(wanted) end
         return
     end
     local t, b = quantThrottle(throttle, grip), quantBrake(brake, grip)
@@ -666,9 +1025,10 @@ local scanError
 local ownBoard, sensorStop, wrongBoardSince
 local lastMarkerD, markerLive, markerIdle = nil, false, 0
 local wasEnabled = false
-local braking = false
+local braking, slowing, starting = false, false, false
 local lastTrainModel
 local brakedFor
+local callingOn, drawnFrom = nil, nil
 
 local function fmtSignal()
     local kind, st, d = si.signalType:get(), si.signalState:get(), si.dist:get() * MILE
@@ -688,6 +1048,7 @@ local function step(dt)
         lastSensorScan, cachedSensors, trackReach, pendingWarning = 0, {}, 0, nil
         doorCooldown, stoppedSince, doorsOpenedAt, braking = 0, nil, nil, false
         presses, failingSince, drawing, givenUp, doorError, doorNote = 0, nil, nil, nil, nil, nil
+        callingOn, drawnFrom, tractionCap = nil, nil, 1
     end
     if not enabled then
         if wasEnabled then
@@ -697,7 +1058,10 @@ local function step(dt)
             if previousAssists ~= nil then si.stopAssistsEnabled:set(previousAssists); previousAssists = nil end
         end
         -- Sand for the player too when they are driving by hand.
-        if tr then updateSanders(ph, math.max(0, tr.speed), math.abs(Inputs:getOverallThrottle() or 0)) end
+        if tr then
+            local handle = Inputs:getOverallThrottle() or 0
+            updateSanders(ph, math.max(0, tr.speed), math.max(handle, 0), math.max(-handle, 0))
+        end
         out("StStatus", "Disabled")
         return
     end
@@ -706,6 +1070,8 @@ local function step(dt)
         previousAssists = si.stopAssistsEnabled:get()
         -- markerDist is only computed while stop assists are on.
         if not previousAssists then si.stopAssistsEnabled:set(true) end
+        -- An AWS warning may already be waiting for an answer.
+        onAws()
     end
     if not tr then out("StStatus", "Waiting for a train"); return end
 
@@ -732,6 +1098,7 @@ local function step(dt)
         local now = os.clock()
         local moved = v * 0.44704 / STUD * (now - lastSensorScan)
         lastSensorScan = now
+        walkMax = math.clamp(lookAhead(ph, v) / STUD, 2600, 6000)
         local ok, found, reach, stations, path = pcall(limitsOnTrack, tr, si.dist:get() * MILE / STUD)
         scanError = not ok and tostring(found) or nil
         if not ok then found, reach = {}, 0 end
@@ -749,6 +1116,7 @@ local function step(dt)
             end
         end
         cachedSensors, trackReach = found, reach
+        setProfile(path, (geometry(tr)) or Vector3.zero)
         local okBoard, board = pcall(chooseBoard, tr, path)
         ownBoard = okBoard and board or nil
         if si.nextStn:get() == si.endStn:get() then
@@ -762,9 +1130,9 @@ local function step(dt)
         local bogies = tr.bogies
         local length = (bogies[1].Position - bogies[#bogies].Position).Magnitude
         for _, sensor in ipairs(ok and stations or {}) do
-            if sensor.id == si.nextStn:get() and not (sensorStop and sensorStop.id == sensor.id) then
+            if sensor.id == si.nextStn:get() and (not (sensorStop and sensorStop.id == sensor.id) or sensorStop.part == sensor.part) then
                 local extra = sensor.kind == "EnableDoorsFront" and 0 or sensor.kind == "EnableDoorsRear" and length or length / 2
-                sensorStop = { id = sensor.id, d = (sensor.studs + extra) * STUD + 3 }
+                sensorStop = { id = sensor.id, part = sensor.part, d = (sensor.studs + extra) * STUD + 3 }
             end
         end
     end
@@ -787,7 +1155,7 @@ local function step(dt)
         presses, failingSince, drawing, givenUp, doorError, doorNote = 0, nil, nil, nil, nil, nil
     end
     if sensorStop then
-        if sensorStop.id ~= nextStn then sensorStop = nil else sensorStop.d = sensorStop.d - v * 0.44704 * dt end
+        if sensorStop.id ~= nextStn then sensorStop = nil else sensorStop.d = sensorStop.d - v * 0.44704 * math.min(dt, 0.05) end -- below 20 fps the game moves trains slower
     end
     local markerD = (si.markerDist and si.markerDist:get() or 0) * MILE
     local gameBoard = si.renderMarker and si.renderMarker:get() or false
@@ -797,7 +1165,7 @@ local function step(dt)
     if lastMarkerD ~= nil and markerD ~= lastMarkerD then
         markerLive, markerIdle = true, 0
     else
-        markerIdle = markerIdle + v * 0.44704 * dt
+        markerIdle = markerIdle + v * 0.44704 * math.min(dt, 0.05)
         if markerIdle > 3 then markerLive = false end
     end
     lastMarkerD = markerD
@@ -821,7 +1189,7 @@ local function step(dt)
     -- The doors could not open at the stopping point: draw forward until they can.
     if drawing then
         ownShown, gameBoard, markerSeen, markerD = false, false, false, 0
-        drawing.left = drawing.left - v * 0.44704 * dt
+        drawing.left = drawing.left - v * 0.44704 * math.min(dt, 0.05)
         if not stopping then drawing = nil
         elseif drawing.left > 0 and doors and doors.inStation and doorsReach ~= 0 then
             add(0, 0, "Stop at " .. tostring(nextStn))
@@ -847,6 +1215,8 @@ local function step(dt)
         wrongBoardSince = nil
     end
 
+    -- Dividing: the game wants the train a little further on before it frees the doors.
+    local dividing = formation("getDoorsHeldReason") ~= nil
     -- Next signal.
     local kind, st, sigD = si.signalType:get(), si.signalState:get(), si.dist:get() * MILE
     if kind ~= "" and sigD > 0 then
@@ -856,9 +1226,36 @@ local function step(dt)
             local margin = SIGNAL_MARGIN
             local boardDue = stopping and (gameBoard or ownShown)
             if drawing or boardDue and markerD > 0 and markerD < sigD - SIGNAL_MIN_MARGIN then margin = SIGNAL_MIN_MARGIN end
+            -- That move is under 2 m, so it fits even close to the signal.
+            if dividing then margin = math.clamp(sigD - 2, 1, SIGNAL_MIN_MARGIN) end
             add(sigD - margin, 0, "Red signal", SAFE_PLAN_BRAKE)
+        elseif kind == "CallingOn" then
+            -- Lets the train into a platform where another one is standing.
+            if sigD < 20 then callingOn = nextStn end
+            add(sigD, CALLING_ON_SPEED, "Calling-on signal")
         elseif signalCaution(kind, st) and not ignoreLimit then add(sigD, cfg("CfgCautionSpeed", 45), "Caution signal") end
     end
+
+    if callingOn and callingOn ~= nextStn then callingOn = nil end
+    if callingOn then cruise = math.min(cruise, CALLING_ON_SPEED) end
+
+    -- Joining: run up to the other train slowly enough not to couple hard. The game stops the train.
+    local couplerGap = si.getCouplerGap and select(2, pcall(si.getCouplerGap))
+    couplerGap = type(couplerGap) == "number" and couplerGap * STUD or nil
+    if dividing then
+        local at = geometry(tr)
+        drawnFrom = drawnFrom or at
+        if drawnFrom and at and horizontal(at - drawnFrom).Magnitude > DIVIDE_DRAW then add(0, 0, "Dividing the train")
+        else cruise = math.min(cruise, 2) end
+    else
+        drawnFrom = nil
+    end
+    if couplerGap then
+        add(couplerGap - 60, CALLING_ON_SPEED, "Joining the train ahead")
+        add(couplerGap - 6, COUPLE_SPEED, "Joining the train ahead", SAFE_PLAN_BRAKE)
+    end
+    -- Neither move may be cut short by the platform's stop board.
+    if couplerGap or dividing then ownShown, gameBoard, markerSeen, markerD, sensorStop = false, false, false, 0, nil end
 
     -- Platform stop board and buffers.
     if stopping and markerD > 0 then markerSeen = true; add(markerD - MARKER_MARGIN, 0, "Stop at " .. tostring(nextStn)) end
@@ -873,15 +1270,24 @@ local function step(dt)
         add(math.max(sensorStop.d, 0), 0, "Stop at " .. tostring(nextStn))
     end
     local bufferD = (si.bufferDist and si.renderBuffer and si.renderBuffer:get()) and si.bufferDist:get() * MILE or 0
+    if si.renderBuffer and si.renderBuffer:get() then
+        bufferD = buffersAhead(tr, nextStn, si.nextPlatform:get(), si.lastStn:get(), bufferD)
+    end
     if bufferD > 0 then add(bufferD - BUFFER_MARGIN, 0, "Buffer stop", SAFE_PLAN_BRAKE) end
 
     -- Station dwell: hold the brake while the doors are open, until the stop is completed.
     if doors and doors.open then add(0, 0, "Loading at " .. tostring(nextStn)) end
 
+    -- With realistic physics, plan every stop with a brake the wheels can hold on this rail.
+    local state = adhesion(ph)
+    local ceiling = state and brakeCeiling(ph, v, bareGrip(state)) or MAX_BRAKE
+    profile.moved = v * 0.44704 * (os.clock() - lastSensorScan)
+
     -- Pick the most restrictive braking curve.
     local target, active = cruise, nil
     for _, c in ipairs(constraints) do
-        local allow = allowedSpeed(ph, c.d, c.v, c.plan)
+        c.grade = gradeTo(ph, c.d)
+        local allow = allowedSpeed(ph, c.d, c.v, math.min(c.plan, ceiling < MAX_BRAKE and ceiling * 0.95 or 1), c.grade)
         if allow < target then target, active = allow, c end
     end
 
@@ -890,10 +1296,17 @@ local function step(dt)
     local locked = Inputs:getThrottleLocked()
     -- Brake late and hard: start at the curve, then hold exactly the level that meets the target
     -- point (close to full service) instead of dipping in and out of the brake.
-    local needed = active and requiredBrake(ph, v, active.d, active.v) or 0
+    local needed, short = 0, false
+    if active then needed, short = requiredBrake(ph, v, active.d, active.v, ceiling, active.grade) end
     -- Low grip caps the brake, so the level at which it lets go has to come down with it.
     local latch = active and math.min(BRAKE_LATCH, 0.72 * math.min(active.plan, gripLimit(ph, v, canSand()))) or BRAKE_LATCH
-    braking = active ~= nil and (v >= target - 0.2 or (braking and needed >= latch and v > active.v))
+    -- Brakes that take seconds to come on and off are applied once: ease them, but do not let go.
+    if ph.useBrakeDelays then latch = 0.15 end
+    if gentle then latch = 0.3 end
+    -- The weakest brake of the arcade controls is 0.4, so let them brake less often and for longer.
+    local arcade = Inputs:getThrottleType() == "SpeedSet"
+    if arcade and active and (active.v > 0 or v < 1.6) then latch = 0.05 end
+    braking = active ~= nil and (v >= target - (arcade and math.min(0.2, target * 0.06) or 0.2) or (braking and needed >= latch and v > active.v))
     if braking then brakedFor = active.why elseif not active or active.why ~= brakedFor then brakedFor = nil end
     if target < 0.3 and v < 0.6 then
         brake = HOLD_BRAKE
@@ -901,20 +1314,27 @@ local function step(dt)
     elseif braking then
         brake = math.clamp(needed, 0.1, MAX_BRAKE)
         statusText = "Braking: " .. active.why
-    elseif v > cruise + 0.5 then
-        brake = math.clamp((v - cruise) * 0.3, 0.15, MAX_BRAKE)
+    elseif v > cruise + (slowing and (arcade and -2 or -0.5) or arcade and 1 or 0.5) then
+        -- Downhill, start from the brake that holds the speed, or it would be tapped on and off.
+        local p = ph.profile
+        local full = p.braking / p.mass * 1.25 * (1 - math.clamp((v - 20) / 70, 0, 1) * 0.25)
+        local hold = math.max(0, -((tonumber(ph.grade) or 0) + 0.001) * 9.81 / math.max(full, 0.1))
+        brake = math.clamp(hold + (v - cruise) * 0.3, 0.1, MAX_BRAKE)
         statusText = "Slowing for limit"
     else
         local err = target - v
         local ok, hold = pcall(ph.getThrottleNeededForConstantSpeed, ph, v)
         hold = ok and hold or 0.3
         throttle = err > 2 and 1 or math.clamp(hold + err * 0.4, 0, 1)
-        if err < 0.4 and throttle < 0.1 then throttle = 0 end
+        if err < 0.4 and throttle < 0.1 or hold <= 0 and err < 2 then throttle = 0 end
         -- Coast just under a braking curve instead of flicking between power and brake.
         -- Once braking for something has begun, do not go back to power unless well below the curve.
-        if active and err < (brakedFor and math.clamp(v * 0.25, 1.5, 6) or 1.5) then throttle = 0 end
+        -- Once pulling away for the last metres, carry on: the target moves a little as the brakes release.
+        if active and err < (starting and 0.6 or brakedFor and math.clamp(v * 0.25, 1.5, 6) or 1.5) then throttle = 0 end
         statusText = active and ("Approaching: " .. active.why) or "Running"
     end
+    starting = throttle > 0 and v <= 0.5
+    slowing = statusText == "Slowing for limit"
     -- Standing with no power on is standing for good, even a few centimetres short of the target: hold
     -- the brake. The game opens doors only with the brake applied.
     if v <= 0.1 and throttle == 0 and brake == 0 then brake, target = HOLD_BRAKE, 0 end
@@ -924,14 +1344,21 @@ local function step(dt)
         -- Power up straight away, without waiting until the train is due to move.
         local action = powerUp(ph)
         if action then statusText = "Powering up (" .. (action:gsub("^toggle", "")) .. ")"
-        elseif ph.engineSounds or ph.engineState or ph.pantoState or ph.batteryState then statusText = "Waiting for power"
+        elseif ph.engineSounds or ph.engineState or ph.pantoState or ph.batteryState or ph.thirdRailState then statusText = "Waiting for power"
         else statusText = "No power - start the engine or raise the pantograph" end
+    elseif changeOver(ph) then
+        statusText = "Changing the power source"
     end
     -- Doors. The game opens them when the train stands still, has passed the platform's door sensor,
     -- has the brake on and has a door over the platform. Decide here, before the controls are set.
     if v > 0 then stoppedSince, failingSince = nil, nil else stoppedSince = stoppedSince or os.clock() end
     local pressDoors = false
-    if doors and stopping and not doors.open and not doors.closing and v <= 0 then
+    -- While the train is being joined or divided the game refuses the doors: that is not a failed stop.
+    -- (It also says so on the whole way to a station where the train divides, so count it only there.)
+    local forming = formation("blocksDoors") == true and doors ~= nil and not doors.open
+        and (doors.inStation or formation("isActive") == true)
+    if forming then failingSince = nil; doorNote = "closed, waiting for the train to join or divide" end
+    if doors and stopping and not forming and not doors.open and not doors.closing and v <= 0 then
         local stood = os.clock() - stoppedSince
         local ahead = boardShown and markerD or bufferD
         local atStop = markerReached or ahead <= DOOR_BOARD_TOLERANCE
@@ -966,8 +1393,22 @@ local function step(dt)
         end
     end
     -- Sand when the wheels would slip, and never ask for more than they can grip.
-    local sanding = updateSanders(ph, v, math.max(throttle, brake))
+    local powerCap, motorCap, tripped = powerLimit(ph, v, dt)
+    if tripped and throttle > 0 then statusText = "Motors overloaded, waiting for them to reset" end
+    throttle = math.min(throttle, motorCap)
+    -- Not enough brake for this stop without sand: ask for all of it, so that the sanders start.
+    local sanding = updateSanders(ph, v, throttle, braking and short and MAX_BRAKE or brake)
     local grip = gripLimit(ph, v, sanding)
+    if state then
+        if throttle > 0 then grip = powerCap
+        elseif v > 1 then
+            grip = brakeCeiling(ph, v, state)
+            -- Sand allows a harder brake than was planned.
+            if braking and short then brake = grip end
+        end
+    end
+    -- The engine's power swings around the setting by up to a frame's worth of change.
+    if not state and throttle > 0 and grip < 1 then grip = grip - math.min(dt, 0.05) end
     apply(tr, throttle, brake, target, grip)
     if sanding then statusText = statusText .. " (sanding)" end
 
@@ -1029,8 +1470,8 @@ function self.stop()
 end
 
 -- Automatic wipers. Weather sets workspace.RainIntensity (0..1) on the client; any rain above 0
--- puts droplets on the glass. The wiper speed (0..3) is upvalue 3 of the "Wipers" input callback,
--- whose upvalues are: 1 train, 2 UserInputService, 3 speed, 4 HUD buttons, 5 animationHandler.
+-- puts droplets on the glass. The wiper speed (0..3) is the train's wiperSpeed; the upvalues of the
+-- "Wipers" input callback are: 1 train, 2 UserInputService, 3 HUD state, 4 animationHandler.
 -- The speed is set directly, the way the game's own code does it, rather than by stepping the
 -- callback: stepping wraps through 3 on the way to 0, depends on Shift being held, and the game
 -- never stops the animation when the cycle reaches 0, so the blades would keep sweeping at full
@@ -1044,15 +1485,10 @@ do
         local ok, v = pcall(debug.getupvalue, wiperFn, i)
         if ok then return v end
     end
-    local function wiperSpeed()
-        local v = upvalue(3)
-        return type(v) == "number" and v or nil
-    end
     local function setWipers(tr, speed)
-        local buttons, anim = upvalue(4), upvalue(5)
-        pcall(debug.setupvalue, wiperFn, 3, speed)
-        local button = type(buttons) == "table" and buttons.Wipers
-        if button and button.activationState then pcall(button.activationState.set, button.activationState, speed > 0 and "on" or "off") end
+        local hud, anim = upvalue(3), upvalue(4)
+        tr.wiperSpeed = speed
+        if type(hud) == "table" and type(hud.syncButtons) == "function" then pcall(hud.syncButtons) end
         local model = tr.wipers[tr.reversed and #tr.wipers or 1]
         local animId = typeof(model) == "Instance" and model:GetAttribute("AnimID")
         if animId and type(anim) == "table" then
@@ -1072,18 +1508,18 @@ do
         while self.alive do
             if not cfg("CfgAutoWipers", false) then
                 lastWanted = nil
-            elseif type(wiperFn) == "function" and wiperSpeed() ~= nil then
+            elseif type(wiperFn) == "function" then
                 local rain = workspace:GetAttribute("RainIntensity") or 0
                 local tr = trainAndPhysics()
                 if tr and type(tr.wipers) == "table" and #tr.wipers > 0 then
                     if tr.model ~= lastModel then lastModel = tr.model; lastWanted = nil end
                     local wanted = wantedSpeed(rain, lastWanted or 0)
                     if wanted ~= lastWanted then
-                        if wiperSpeed() ~= wanted then setWipers(tr, wanted) end
+                        if (tr.wiperSpeed or 0) ~= wanted then setWipers(tr, wanted) end
                         lastWanted = wanted
                     end
                 end
-                out("StWipers", string.format("rain %.2f, wipers %s", rain, tostring(wiperSpeed())))
+                out("StWipers", string.format("rain %.2f, wipers %s", rain, tostring(tr and tr.wiperSpeed or 0)))
             end
             task.wait(1)
         end
@@ -1101,8 +1537,34 @@ do
         for _, t in ipairs(filtergc("table", { Keys = { "Continue", "Despawn" } }, false)) do
             local continue_, despawn = rawget(t, "Continue"), rawget(t, "Despawn")
             if type(continue_) == "function" and type(despawn) == "function"
-                and table.find(debug.getupvalues(continue_), TH) then return t end
+                and debug.info(despawn, "s") == debug.info(continue_, "s") then return t end
         end
+    end
+    -- What the game last asked the server for, kept by the function that starts the next route.
+    local function lastRequest(bindings)
+        for _, fn in pairs(debug.getupvalues(bindings.Continue)) do
+            if type(fn) == "function" and debug.info(fn, "n") == "startNewRoute" then
+                for _, v in pairs(debug.getupvalues(fn)) do
+                    if type(v) == "table" and rawget(v, "serviceTypes") and rawget(v, "startEpoch") then return v end
+                end
+            end
+        end
+    end
+    -- Trains running to a timetable are given their next service instead of a list to choose from.
+    -- Returns its state ("loading", "ready", "stabled"...) and the function behind the screen's button.
+    local gameMain
+    local function nextService()
+        if not gameMain then
+            local ok, t = pcall(filtergc, "table", { Keys = { "nextUpShown", "despawnGuard" } }, true)
+            gameMain = ok and type(t) == "table" and t or nil
+        end
+        local show = gameMain and rawget(gameMain, "showEndScreen")
+        if type(show) ~= "function" then return end
+        local info, go = gameMain.nextUpShown:get(false), nil
+        for _, fn in pairs(debug.getupvalues(show)) do
+            if type(fn) == "function" and debug.info(fn, "n") ~= "despawn" then go = fn end
+        end
+        return type(info) == "table" and info.state or nil, go
     end
     local function minutes(route) return route.stations[#route.stations].timeOffset end
     local function coinsPerMinute(route) return (tonumber(route.maximumEarnings) or 0) / minutes(route) end
@@ -1149,8 +1611,7 @@ do
         end
     end))
     local function finishShift()
-        local onScreen = TH.isEndRouteScreen and trainAndPhysics() ~= nil
-            and workspace.Trains:FindFirstChild(Players.LocalPlayer.Name) ~= nil
+        local onScreen = TH.isEndRouteScreen and trainAndPhysics() ~= nil and ownModel() ~= nil
         if not onScreen then
             -- Terminating fires with the screen already up, so this never drops a new shift.
             shift = nil
@@ -1170,6 +1631,18 @@ do
         -- Leave the summary up briefly, and let the score reach the server first.
         if now - shift.at < 5 then out("StShift", "Shift completed"); return end
         if shift.tries >= 4 then out("StShift", shift.problem or "Could not start the next route"); return end
+        local service, go
+        if mode ~= "despawn" then service, go = nextService() end
+        if service == "ready" and go then
+            shift.tries, shift.nextTry, shift.problem = shift.tries + 1, now + 12, "The next service did not start"
+            out("StShift", "Starting the next timetabled service")
+            task.spawn(go)
+            return
+        elseif service then
+            out("StShift", (service == "loading" or service == "later" or service == "stabled") and "Waiting for the next timetabled service"
+                or "This train has no next service")
+            return
+        end
         local bindings = pickerBindings()
         if not bindings then
             shift.tries, shift.nextTry, shift.problem = shift.tries + 1, now + 5, "The game's route picker was not found"
@@ -1184,14 +1657,10 @@ do
         local route = shift.routes and chooseRoute(mode, shift.routes)
         if not route then
             if now - shift.at < 15 then out("StShift", "Waiting for the list of routes"); return end
-            -- No (usable) list: repeat the game's own request, which Continue keeps as an upvalue.
+            -- No (usable) list: repeat the game's own request.
             shift.tries, shift.nextTry, shift.problem = shift.tries + 1, now + 15, "No route is available from here"
-            for _, v in pairs(debug.getupvalues(bindings.Continue)) do
-                if type(v) == "table" and rawget(v, "serviceTypes") and rawget(v, "startEpoch") then
-                    Events.FetchRoutes:FireServer(v)
-                    break
-                end
-            end
+            local request = lastRequest(bindings)
+            if request then Events.FetchRoutes:FireServer(request) end
             return
         end
         shift.tries, shift.nextTry, shift.problem = shift.tries + 1, now + 12, "The next route did not start"
@@ -1219,72 +1688,112 @@ do
     local HttpService = game:GetService("HttpService")
     local me = Players.LocalPlayer.Name
 
-    -- The platform departure boards: boards[station id][platform].trainQueue, upvalue 1 of updateBoards.
-    local boards, nextProbe = nil, 0
+    -- The game's departure boards: stations[station id].platforms[platform].data.trains, plus a state for
+    -- each train with its delay. Both are upvalues of removeTrainFromDisplays: 1 train states, 2 stations.
+    local states, boards, nextProbe = nil, nil, 0
     local function findBoards()
         if boards or os.clock() < nextProbe then return boards end
         nextProbe = os.clock() + 10
-        local ok, fn = pcall(filtergc, "function", { Name = "updateBoards" }, true)
+        local ok, fn = pcall(filtergc, "function", { Name = "removeTrainFromDisplays" }, true)
         if not ok or type(fn) ~= "function" then return end
-        local okUp, value = pcall(debug.getupvalue, fn, 1)
-        if okUp and type(value) == "table" then boards = value end
+        local ok1, trainStates = pcall(debug.getupvalue, fn, 1)
+        local ok2, stations = pcall(debug.getupvalue, fn, 2)
+        if ok1 and ok2 and type(trainStates) == "table" and type(stations) == "table" then states, boards = trainStates, stations end
         return boards
     end
-    local function stopOf(id, t, platforms)
-        local list = {}
-        for _, p in pairs(type(platforms) == "table" and platforms or {}) do table.insert(list, tostring(p)) end
-        return { id, t, table.concat(list, "/") }
+    -- The boards list later stops by name only.
+    local idByName = {}
+    for _, station in ipairs(game:GetService("ReplicatedStorage").Stations:GetChildren()) do
+        idByName[station:GetAttribute("StationName") or station.Name] = station.Name
+    end
+    -- Arrival and departure boards give the same call slightly different times: keep it as one stop.
+    local function addStop(train, id, t, platform)
+        for _, stop in ipairs(train.stops) do
+            if stop[1] == id and math.abs(stop[2] - t) < 600 then
+                if stop[3] == "" then stop[3] = platform end
+                return
+            end
+        end
+        table.insert(train.stops, { id, t, platform })
+    end
+    local function driverOf(id)
+        if id == trainId() then return me end
+        local model = workspace.Trains:FindFirstChild(id)
+        return model and model:GetAttribute("Driver") or id
     end
     local function readTrains()
         local source, trains = findBoards(), {}
         if not source then return end
-        for id, platforms in pairs(source) do
-            for _, platform in pairs(platforms) do
-                for _, e in ipairs(type(platform) == "table" and platform.trainQueue or {}) do
-                    if type(e.plr) == "string" and type(e.t) == "number" then
-                        local train = trains[e.plr]
+        for id, station in pairs(source) do
+            for _, platform in pairs(type(station) == "table" and station.platforms or {}) do
+                for _, e in ipairs(type(platform) == "table" and platform.data and platform.data.trains or {}) do
+                    if type(e.train) == "string" and type(e.dueTime) == "number" then
+                        local driver = driverOf(e.train)
+                        local train = trains[driver]
                         if not train then
-                            train = { stops = {}, line = e.line, delay = tonumber(e.delayMins) or 0 }
-                            trains[e.plr] = train
+                            local known = states[e.train]
+                            train = { stops = {}, line = e.line, delay = known and tonumber(known.delayMins)
+                                or ((tonumber(e.exptTime) or e.dueTime) - e.dueTime) / 60 }
+                            trains[driver] = train
                         end
-                        train.stops[id .. e.t] = stopOf(id, e.t, e.platforms)
+                        addStop(train, id, e.dueTime, tostring(e.platform or ""))
                         -- Stations without a board appear only in the list of stops after this one.
                         for _, later in ipairs(type(e.route) == "table" and e.route or {}) do
-                            if later.id and type(later.epochT) == "number" and not train.stops[later.id .. later.epochT] then
-                                train.stops[later.id .. later.epochT] = stopOf(later.id, later.epochT, later.platforms)
-                            end
+                            local laterId = idByName[later.station]
+                            if laterId and type(later.dueTime) == "number" then addStop(train, laterId, later.dueTime, "") end
                         end
                     end
                 end
             end
         end
         for _, train in pairs(trains) do
-            local list = {}
-            for _, stop in pairs(train.stops) do table.insert(list, stop) end
-            table.sort(list, function(a, b) if a[2] ~= b[2] then return a[2] < b[2] end return a[1] < b[1] end)
-            train.stops = list
+            table.sort(train.stops, function(a, b) if a[2] ~= b[2] then return a[2] < b[2] end return a[1] < b[1] end)
         end
         return trains
     end
 
-    -- A despawn the player did not ask for. The menu and After shift call the game's despawn directly,
-    -- which triggers "Despawning"; the server's own Despawn event comes first only when it decides.
-    local lastTrainAt, despawningAt, notice, noticeAt, accidents = 0, 0, nil, 0, link:GetAttribute("StAccident") or 0
-    local function onDespawning() despawningAt = os.clock() end
+    -- A despawn the player did not ask for. All of them run the game's despawn function, which triggers
+    -- "Despawning". A button calls it from its own function; the server's packet starts it directly.
+    local lastTrainAt, resetAt, notice, noticeAt, accidents = 0, 0, nil, 0, link:GetAttribute("StAccident") or 0
+    local onDespawn
+    local function onDespawning()
+        local outermost
+        for level = 1, 40 do
+            local name = debug.info(level, "n")
+            if name == nil then break end
+            outermost = name
+        end
+        if outermost == "despawn" and not TH.isEndRouteScreen then onDespawn() end
+    end
     Triggers:add("Despawning", onDespawning)
     table.insert(cleanups, function() Triggers:remove("Despawning", onDespawning) end)
     local function onNotice(text)
         if type(text) == "string" and #text > 12 then notice, noticeAt = text, os.clock() end
     end
     table.insert(connections, Events.CreateNotif.Event:Connect(onNotice))
-    table.insert(connections, Events.DisplayNotif.OnClientEvent:Connect(onNotice))
-    local function onDespawn(derailmentOnly)
+    -- Messages from the server skip that event and call the notification module.
+    local okNotif, Notifications = pcall(require, M.UI.notifications)
+    local createNotif = okNotif and type(Notifications) == "table" and Notifications.createNotif
+    if type(createNotif) == "function" then
+        local function wrapped(text, ...)
+            onNotice(text)
+            return createNotif(text, ...)
+        end
+        if pcall(function() Notifications.createNotif = wrapped end) then
+            table.insert(cleanups, function()
+                if Notifications.createNotif == wrapped then Notifications.createNotif = createNotif end
+            end)
+        end
+    end
+    function onDespawn()
         local at = os.clock()
-        if at - lastTrainAt > 5 or (despawningAt > 0 and at - despawningAt > 0.5 and at - despawningAt < 30) then return end
+        if at - lastTrainAt > 5 then return end
         lastTrainAt = 0
         -- The game shows its reason just after the event.
         task.delay(1.5, function()
             if not self.alive then return end
+            -- Roblox's Reset button also starts it directly; that one counts only when the train derailed.
+            local derailmentOnly = math.abs(resetAt - at) < 0.5
             local reason = noticeAt > at - 5 and notice or nil
             if derailmentOnly and not (reason and reason:lower():find("derail")) then return end
             accidents += 1
@@ -1292,14 +1801,12 @@ do
             out("StAccident", accidents)
         end)
     end
-    table.insert(connections, Events.Despawn.OnClientEvent:Connect(function() onDespawn(false) end))
-    -- Also fired by Roblox's Reset button, so this one counts only with the derailment message.
-    table.insert(connections, Events.DespawnClient.Event:Connect(function() onDespawn(true) end))
+    table.insert(connections, Events.DespawnClient.Event:Connect(function() resetAt = os.clock() end))
 
     local heldSince
     local function report(withBoards)
         local tr = trainAndPhysics()
-        local hasTrain = tr ~= nil and workspace.Trains:FindFirstChild(me) ~= nil
+        local hasTrain = tr ~= nil and ownModel() ~= nil
         if hasTrain then lastTrainAt = os.clock() end
         local doors = hasTrain and doorState() or nil
         out("StDoorsOpen", doors and doors.open or false)
@@ -1491,7 +1998,7 @@ end
 
 local startupOk, startupError = xpcall(function()
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
-local window = Rayfield:CreateWindow({ name = "BR Autopilot", subtitle = "v0.1.0", sidebarLayout = false, showName = "BR Autopilot", showIcon = 129821264902164 })
+local window = Rayfield:CreateWindow({ name = "BR Autopilot", subtitle = "v1.0.1", sidebarLayout = false, showName = "BR Autopilot", showIcon = 129821264902164 })
 -- RAYFIELD BACKGROUNDS: shifted gradients can render as hard black bands.
 -- Use solid window/popup surfaces and one shared solid tile colour.
 do
@@ -1532,6 +2039,88 @@ local tab = window:CreateTab({ name = "Autopilot", icon = 129821264902164 })
 local webhookTab = window:CreateTab({ name = "Webhook", icon = 99655312194824 })
 local misc = window:CreateTab({ name = "Misc", icon = 77809595764614 })
 local diagnostics = window:CreateTab({ name = "Diagnostics", icon = 97570727772308 })
+local changelog = window:CreateTab({ name = "Changelog", icon = 99301521321801 })
+-- CHANGELOG: release cards use the normal Rayfield theme and tab scrolling, as in SCR-Autopilot.
+do
+    local ADDED, CHANGED = '<font color="#69D98B">+</font>', '<font color="#E8BC64">~</font>'
+    -- Newest first; the first one gets the "Latest" badge.
+    local releases = {
+        { version = "1.0.1", items = {
+            { CHANGED, "Works with the British Railway 2.0 update" },
+            { ADDED, "Third rail power, calling-on signals, and joining or dividing trains" },
+            { ADDED, "Realistic physics: allows for each coach's grip" },
+            { ADDED, "This changelog tab" },
+        } },
+        { version = "1.0.0", items = { { ADDED, "Initial release of the script" } } },
+    }
+    local panel = changelog:CreateGroup({ direction = "column" })
+    panel.main.Size = UDim2.new(1, -20, 0, 0)
+    panel.main.BackgroundTransparency = 0.35
+    window:Create("UICorner", { CornerRadius = UDim.new(0, 14), Parent = panel.main })
+    window:Create("UIStroke", { Thickness = 1, Transparency = 0.65, Parent = panel.main }, { Color = "SurfaceStroke" })
+    window:Create("UIPadding", {
+        PaddingTop = UDim.new(0, 16), PaddingBottom = UDim.new(0, 16),
+        PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16), Parent = panel.main,
+    })
+    panel.main.BackgroundColor3 = window.theme.StatBackground
+    window.themeProperties[panel.main] = { BackgroundColor3 = "StatBackground" }
+    panel:CreateSection({ name = "Recent changes" })
+
+    local function addBadge(card)
+        -- Keep the badge in its own column at the right of the title.
+        card.title.Size = UDim2.new(1, -56, 0, 0)
+        local green = Color3.fromRGB(34, 197, 94)
+        local badge = window:Create("Frame", {
+            Name = "LatestBadge", Size = UDim2.fromOffset(50, 22), BackgroundTransparency = 1, BorderSizePixel = 0,
+            LayoutOrder = 2, Parent = card.titleRow,
+        })
+        window:Create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = badge })
+        window:Create("UIStroke", { Color = green, Thickness = 1, Transparency = 0.1, Parent = badge })
+        window:Create("TextLabel", {
+            Name = "Latest", Text = "Latest", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+            TextColor3 = green, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Center,
+            TextYAlignment = Enum.TextYAlignment.Center, Parent = badge,
+        }, { FontFace = "Font" })
+    end
+    for index, release in ipairs(releases) do
+        local lines = {}
+        for _, item in ipairs(release.items) do table.insert(lines, item[1] .. " " .. item[2]) end
+        local card = panel:CreateText({ name = "Version " .. release.version, text = table.concat(lines, "\n") })
+        card.main.Size = UDim2.new(1, 0, 0, 0)
+        if index == 1 then addBadge(card) end
+        -- The marker has its own column, so wrapped text keeps its indent.
+        local content = window:Create("Frame", {
+            Name = "ChangelogItems", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1, BorderSizePixel = 0, LayoutOrder = 2, Parent = card.main,
+        })
+        window:Create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6), Parent = content })
+        local labels = {}
+        for order, item in ipairs(release.items) do
+            local row = window:Create("Frame", {
+                Name = "ChangelogItem", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+                BackgroundTransparency = 1, BorderSizePixel = 0, LayoutOrder = order, Parent = content,
+            })
+            local function label(name, value, x, size, wrapped)
+                table.insert(labels, window:Create("TextLabel", {
+                    Name = name, Text = value, Position = UDim2.fromOffset(x, 0), Size = size,
+                    AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, BorderSizePixel = 0,
+                    TextSize = card.body.TextSize, LineHeight = 1, RichText = true, TextWrapped = wrapped,
+                    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+                    TextTransparency = 1, Parent = row,
+                }, { TextColor3 = "ContentColor", FontFace = "Font" }))
+            end
+            label("Marker", item[1], 0, UDim2.fromOffset(20, 0), false)
+            label("Content", item[2], 20, UDim2.new(1, -20, 0, 0), true)
+        end
+        card.body.Visible = false
+        local setShown = card._setShown
+        function card:_setShown(shown, instant)
+            setShown(self, shown, instant)
+            for _, text in ipairs(labels) do window:_reveal(text, { TextTransparency = shown and 0.45 or 1 }, instant) end
+        end
+    end
+end
+-- END CHANGELOG
 
 local state = { alive = true, enabled = false, mode = "Disabled", confirmationPopup = nil, cleanups = {} }
 env.BRAutopilot = state
@@ -1639,6 +2228,13 @@ local function notify(message)
     window:Notify({ title = "BR Autopilot", content = message, duration = 6 })
 end
 state.log, state.setStatus, state.notify, state.setLiveText = log, setStatus, notify, setLiveText
+changelog:CreateButton({ name = "Watch an ad to buy me a coffee", callback = function()
+    if not state.alive then return end
+    setthreadidentity(8)
+    local copy = setclipboard or toclipboard
+    local ok = type(copy) == "function" and pcall(copy, "https://direct-link.net/948103/0jVRW0HK5VCx")
+    notify(ok and "Link copied at clipboard." or "Clipboard copy failed.")
+end })
 
 -- DRIVING: the controller runs in the game's own VM; this side only configures and reads it.
 local shutdownHolder = shutdown
@@ -1650,7 +2246,7 @@ link:SetAttribute("CfgCautionSpeed", 45)
 link:SetAttribute("CfgAutoWipers", false)
 link:SetAttribute("CfgIgnoreLimit", false)
 link:SetAttribute("CfgAutoSand", true)
-link:SetAttribute("CfgAfterShift", "")
+link:SetAttribute("CfgAfterShift", "random")
 link.Parent = shutdownHolder
 
 -- Find the game's VM without loading modules into the others: requiring TrainHandling in a
@@ -1668,7 +2264,7 @@ local function findGameThread()
         do
             link:SetAttribute(probeKey, nil)
             pcall(run_on_thread, thread, ([[
-                local ok, hit = pcall(filtergc, "table", { Keys = { "signalInfo", "redHold" } }, true)
+                local ok, hit = pcall(filtergc, "table", { Keys = { "signalInfo", "signalStates" } }, true)
                 local holder = game:GetService("Players").LocalPlayer.PlayerGui:FindFirstChild("BRAutopilotShutdown", true)
                 local link = holder and holder:FindFirstChild("Link")
                 if link then link:SetAttribute("%s", ok and hit ~= nil and %d or -1) end
@@ -1679,7 +2275,7 @@ local function findGameThread()
         end
     end
     link:SetAttribute(probeKey, nil)
-    local ok, hit = pcall(filtergc, "table", { Keys = { "signalInfo", "redHold" } }, true)
+    local ok, hit = pcall(filtergc, "table", { Keys = { "signalInfo", "signalStates" } }, true)
     if ok and hit then return "local" end
 end
 
@@ -1781,7 +2377,7 @@ local AFTER_SHIFT = { "Despawn the train", "Choose a random route", "Choose the 
 local AFTER_SHIFT_MODES = { [AFTER_SHIFT[1]] = "despawn", [AFTER_SHIFT[2]] = "random", [AFTER_SHIFT[3]] = "shortest",
     [AFTER_SHIFT[4]] = "longest", [AFTER_SHIFT[5]] = "coins" }
 local function setAfterShift(value) link:SetAttribute("CfgAfterShift", AFTER_SHIFT_MODES[value] or "") end
-local afterShiftControl = tab:CreateDropdown({ name = "After shift", options = AFTER_SHIFT, value = {},
+local afterShiftControl = tab:CreateDropdown({ name = "After shift", options = AFTER_SHIFT, value = AFTER_SHIFT[2],
     placeholder = "Choose an action", forgetState = true, callback = setAfterShift })
 widenOptions(afterShiftControl)
 state.setAfterShift = function(value) setthreadidentity(8); afterShiftControl:Set(value) end
@@ -1959,7 +2555,9 @@ end
 table.sort(stationNames)
 function StationBoard.ownRoute(attribute)
     local trains = workspace:FindFirstChild("Trains")
-    local model = trains and trains:FindFirstChild(game:GetService("Players").LocalPlayer.Name)
+    -- Timetabled servers name trains by an id instead of their driver.
+    local player = game:GetService("Players").LocalPlayer
+    local model = trains and trains:FindFirstChild(player:GetAttribute("TrainId") or player.Name)
     return model and StationBoard.decode(model:GetAttribute(attribute)) or nil, model
 end
 misc:CreateSection({ name = "Station search" })
@@ -4499,7 +5097,9 @@ ConfigStore.control("maxSpeed", 125, maximumSpeedControl, function()
 end, setMaximumSpeed, ConfigStore.speed)
 ConfigStore.control("cautionSpeed", 45, cautionSpeedControl, linkSetting("CfgCautionSpeed"), setCautionSpeed, ConfigStore.speed)
 ConfigStore.control("ignoreSpeedLimit", false, ignoreSpeedLimitControl, linkSetting("CfgIgnoreLimit"), setIgnoreLimit, ConfigStore.boolean)
-ConfigStore.bind("afterShift", "", linkSetting("CfgAfterShift"), function(value)
+ConfigStore.bind("afterShift", "random", linkSetting("CfgAfterShift"), function(value)
+    -- Settings saved before there was a default hold "" for "never chosen".
+    if value == "" then value = "random" end
     link:SetAttribute("CfgAfterShift", value)
     local label
     for text, mode in pairs(AFTER_SHIFT_MODES) do if mode == value then label = text end end
